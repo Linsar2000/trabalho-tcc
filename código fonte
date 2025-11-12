@@ -1,0 +1,195 @@
+import tkinter as tk
+import pyautogui 
+from eyetrax.calibration import (
+    run_5_point_calibration,
+    run_9_point_calibration,
+    run_lissajous_calibration,
+)
+from eyetrax.cli import parse_common_args
+from eyetrax.filters import KalmanSmoother, KDESmoother, NoSmoother, make_kalman
+from eyetrax.gaze import GazeEstimator
+from eyetrax.utils.draw import draw_cursor, make_thumbnail
+from eyetrax.utils.screen import get_screen_size
+from eyetrax.utils.video import camera, fullscreen, iter_frames
+import cv2
+import mediapipe as mp
+import numpy as np
+from PIL import Image, ImageTk
+import csv
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+
+# Opção para calibrar novamente
+def create_new_model():
+
+    estimator = GazeEstimator()
+    run_9_point_calibration(estimator)
+    estimator.save_model("gaze_model.pkl")
+
+def view_heatmap():
+
+    screen_width, screen_height = pyautogui.size()
+    df = pd.read_csv('dados.csv')
+    sns.kdeplot(data=df, x="x", y="y", fill=True, clip=((0, screen_width), (0, screen_height)), thresh=0, levels=100, cmap="rocket")
+    plt.show()
+
+# Opção para iniciar o programa usando calibração existente
+def main():
+
+    # Removendo popup de seleção da tela
+    #root_ini.withdraw()
+    root_ini.destroy()
+
+    # Pega tamanho da tela pra criar janela de sobreposição
+    screen_width, screen_height = pyautogui.size()
+
+    # Criando base da tela de sobreposição: Declara janela com tamanho da tela, sempre sobreposta e com a cor transparente sendo VERDE
+    root = tk.Tk()
+    root.title("Overlay")
+    root.geometry(str(screen_width)+"x"+str(screen_height)+"+0+0")
+    root.wm_attributes('-transparentcolor', 'green', '-topmost', True)
+    root.overrideredirect(True)
+
+    # Carregando modelo de rastreamento ocular
+    estimator = GazeEstimator()
+    estimator.load_model("gaze_model.pkl")
+
+    # Refinando o modelo de rastreamento ocular com filtro Kalman
+    kalman = make_kalman()
+    smoother = KalmanSmoother(kalman)
+    smoother.tune(estimator)
+
+    # Inicia a webcam
+    cap = cv2.VideoCapture(0)
+
+    # Cria a tela dentro janela base de sobreposição, é aqui que é desenhado o ponto que representa o olhar
+    canvas = tk.Canvas(root, bg="green") # A tela tem cor de fundo verde pois na janela base foi definido que a cor verde é transparente
+    canvas.pack(fill=tk.BOTH, expand=True)
+
+    # Botão para finalizar o programa
+    button = tk.Button(canvas, text="Sair do programa", command=lambda:(arquivo_csv.close(), root.destroy(), view_heatmap()))
+    button.pack()
+
+    # Texto mostrando as coordenadas do olhar
+    texto = tk.StringVar()
+    texto.set("Coords.: X:0000 Y:0000")
+    label = tk.Label(canvas, textvariable = texto, fg="red", bg="black", font=("Arial", 10))
+    label.pack()
+
+    # Declarando o ponto na tela que representa o olhar
+    point_size = 40
+    point = canvas.create_oval(0, 0, point_size, point_size, fill="red")
+
+    # Declarando a exibição em tempo real da webcam dentro da janela base de sobreposição (para não abrir popup)
+    video_label = tk.Label(canvas)
+    video_label.place(relx=1, rely=0.945, anchor="se")
+    
+    cursor_alpha = 0.0
+    cursor_step = 0.05
+
+    # Tenta abrir o arquivo CSV para escrever os dados, caso o arquivo já esteja aberto dá um erro
+    try:
+        arquivo_csv = open('dados.csv','w', newline='')
+        csv_writer = csv.writer(arquivo_csv, delimiter=',')
+        csv_writer.writerow(["x", "y"])
+    except:
+        print('Erro ao abrir o arquivo Excel. Arquivo pode já estar sendo usado.')
+        root.destroy()
+        exit
+    
+    # Malha de detecção de rosto para demarcação dos olhos
+    face_mesh = mp.solutions.face_mesh.FaceMesh(refine_landmarks=True)
+
+    # Enquanto a janela base estiver aberta
+    if root.winfo_exists():
+        try:
+            while True:
+
+                # Leitura da webcam pro frame
+                ret, frame = cap.read()
+
+                # Processamento da imagem capturada pela webcam pelo modelo de rastreamento
+                features, blink = estimator.extract_features(frame)
+
+                # Demarcação dos olhos
+                frame = cv2.flip(frame, 1)
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) 
+                output = face_mesh.process(rgb_frame)
+                landmark_points = output.multi_face_landmarks
+                frame_h, frame_w, _ = frame.shape
+                if landmark_points:
+                    landmarks = landmark_points[0].landmark
+
+                    # Demarcação do olho esquerdo
+                    x1_esq = int(landmarks[107].x * frame_w)
+                    y1_esq = int(landmarks[107].y * frame_h)
+                    x2_esq = int(landmarks[117].x * frame_w)
+                    y2_esq = int(landmarks[117].y * frame_h)
+                    cv2.rectangle(frame, (x1_esq, y1_esq), (x2_esq, y2_esq), (0,255,0), 2)
+
+                    # Demarcação do olho direito
+                    x1_dir = int(landmarks[336].x * frame_w)
+                    y1_dir = int(landmarks[336].y * frame_h)
+                    x2_dir = int(landmarks[346].x * frame_w)
+                    y2_dir = int(landmarks[346].y * frame_h)
+                    cv2.rectangle(frame, (x1_dir, y1_dir), (x2_dir, y2_dir), (0,255,0), 2)
+            
+                # Tratamento da imagem pra poder exibir na janela de sobreposição do Tkinter
+                #frame = cv2.flip(frame, 1) # Inverte a imagem 
+                frame_width = cap.get(cv2.CAP_PROP_FRAME_WIDTH) # Pega tamanho original da imagem da camera
+                frame_height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+                frame = cv2.resize(frame,(int(frame_width*0.60), int(frame_height*0.60))) # Reduz tamanho da imagem da camera pra 60%
+                # Conversão da imagem para padrão aceito pelo Tkinter
+                cv2image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                img = Image.fromarray(cv2image)
+                imgtk = ImageTk.PhotoImage(image=img)
+                # Inserindo a imagem no objeto da janela que foi declarado anteriormente para atualizar em tempo real
+                video_label.imgtk = imgtk
+                video_label.config(image=imgtk)
+
+                # Predição do ponto que representa o olhar
+                if features is not None and not blink:
+                    gaze_point = estimator.predict(np.array([features]))[0]
+                    x, y = map(int, gaze_point)
+                    x_pred, y_pred = smoother.step(x, y)
+                    cursor_alpha = min(cursor_alpha + cursor_step, 1.0)
+                    #print(f"Gaze: ({x:.0f}, {y:.0f})")
+
+
+                new_x1 = x_pred - point_size / 2
+                new_y1 = y_pred - point_size / 2
+                new_x2 = x_pred + point_size / 2
+                new_y2 = y_pred + point_size / 2
+
+                # Update the position of the point
+                
+                canvas.coords(point, new_x1, new_y1, new_x2, new_y2)
+                string = f"Coords.: X:{x_pred} Y:{y_pred}" 
+                texto.set(string)
+
+                csv_writer = csv.writer(arquivo_csv, delimiter=',')
+                if x_pred <= screen_width and y_pred <= screen_height and x_pred >= 0 and y_pred >= 0:
+                    csv_writer.writerow([x_pred, screen_height - y_pred])
+                
+
+                root.update()
+        except:
+            pass
+    return
+
+if __name__ == "__main__":
+    root_ini = tk.Tk()
+    # Título da janela principal
+    root_ini.title("Rastreamento Ocular")
+    # Texto acima dos botçoes    
+    text = tk.Label(root_ini, text="CALIBRE OU INICIE O RASTREAMENTO")
+    # Botão 1
+    button = tk.Button(root_ini, text="CALIBRAR", command=create_new_model)
+    # Botão 2
+    button2 = tk.Button(root_ini, text="INICIAR RASTREAMENTO", command=main)
+    text.pack()
+    button.pack()
+    button2.pack()
+    root_ini.mainloop()
+    #main()
